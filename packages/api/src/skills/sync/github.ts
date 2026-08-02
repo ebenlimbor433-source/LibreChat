@@ -22,10 +22,12 @@ import type {
   SkillSyncStatusInput,
 } from '@librechat/data-schemas';
 import type { SkillSyncConfig, SkillSyncGitHubSourceConfig } from 'librechat-data-provider';
+import type { RepoTreeEntry, RepoCommit } from './adapters/types';
+import { RepoAdapterError } from './adapters/types';
+import { createGitHubRepoAdapter } from './adapters/github';
 import { DEFAULT_SKILL_IMPORT_LIMITS } from '../limits';
 import { parseSkillMarkdown } from '../parse';
 
-const GITHUB_API_BASE = 'https://api.github.com';
 const SYSTEM_AUTHOR_ID = new Types.ObjectId('000000000000000000000000');
 const SYSTEM_AUTHOR_NAME = 'GitHub Sync';
 const PROVIDER: SkillSyncProvider = 'github';
@@ -43,19 +45,6 @@ type GitHubTreeEntry = {
   sha: string;
   size?: number;
   url: string;
-};
-
-type GitHubTreeResponse = {
-  sha: string;
-  tree: GitHubTreeEntry[];
-  truncated: boolean;
-};
-
-type GitHubBlobResponse = {
-  sha: string;
-  content: string;
-  encoding: string;
-  size: number;
 };
 
 type GitHubCommitResponse = {
@@ -171,12 +160,12 @@ export type GitHubSkillSyncDeps = {
   }) => Promise<UpdateSkillResult>;
   getSkillById: (id: string | Types.ObjectId) => Promise<(ISkill & { _id: Types.ObjectId }) | null>;
   findSkillBySourceIdentity: (params: {
-    source: 'github' | 'notion';
+    source: 'github' | 'gitlab' | 'notion';
     upstreamId: string;
     tenantId?: string;
   }) => Promise<(ISkill & { _id: Types.ObjectId }) | null>;
   listSkillsBySource: (params: {
-    source: 'github' | 'notion';
+    source: 'github' | 'gitlab' | 'notion';
     sourceId: string;
   }) => Promise<Array<ISkill & { _id: Types.ObjectId }>>;
   listSkillFiles: (
@@ -463,77 +452,28 @@ function sanitizeError(error: unknown): { code: string; message: string } {
   return { code: 'SYNC_FAILED', message: 'Unknown skill sync failure' };
 }
 
-function buildGitHubHeaders(token: string): HeadersInit {
-  return {
-    Accept: 'application/vnd.github+json',
-    Authorization: `Bearer ${token}`,
-    'X-GitHub-Api-Version': '2022-11-28',
-    'User-Agent': 'LibreChat-Skill-Sync',
-  };
+/**
+ * Bridges the provider-agnostic `RepoAdapterError` thrown by adapters back into
+ * the `SkillSyncError` this module's orchestration and tests already key on, so
+ * extracting the REST transport into an adapter changes no observable error code.
+ */
+function toSkillSyncError(error: unknown): unknown {
+  if (error instanceof RepoAdapterError) {
+    return new SkillSyncError(error.code, error.message);
+  }
+  return error;
 }
 
-function buildGitHubUrl(pathname: string): string {
-  return `${GITHUB_API_BASE}${pathname}`;
-}
-
-function encodeGitHubPath(value: string): string {
-  return value.split('/').map(encodeURIComponent).join('/');
-}
-
-async function readGitHubErrorMessage(response: Response): Promise<string | undefined> {
+async function withAdapterErrors<T>(run: () => Promise<T>): Promise<T> {
   try {
-    const body = (await response.json()) as { message?: unknown };
-    return typeof body.message === 'string' ? body.message : undefined;
-  } catch {
-    return undefined;
+    return await run();
+  } catch (error) {
+    throw toSkillSyncError(error);
   }
 }
 
-function isGitHubRateLimitResponse(params: {
-  status: number;
-  remaining: string | null;
-  retryAfter: string | null;
-  message?: string;
-}): boolean {
-  if (params.status === 429 || params.remaining === '0' || params.retryAfter) {
-    return true;
-  }
-  const message = params.message?.toLowerCase() ?? '';
-  return message.includes('rate limit') || message.includes('abuse detection');
-}
-
-async function githubJson<T>(params: {
-  fetchFn: FetchFn;
-  token: string;
-  pathname: string;
-}): Promise<T> {
-  const response = await params.fetchFn(buildGitHubUrl(params.pathname), {
-    headers: buildGitHubHeaders(params.token),
-  });
-  if (response.ok) {
-    return (await response.json()) as T;
-  }
-  const remaining = response.headers.get('x-ratelimit-remaining');
-  const retryAfter = response.headers.get('retry-after');
-  const message = await readGitHubErrorMessage(response);
-  if (response.status === 401 || response.status === 403 || response.status === 429) {
-    const code = isGitHubRateLimitResponse({
-      status: response.status,
-      remaining,
-      retryAfter,
-      message,
-    })
-      ? 'GITHUB_RATE_LIMITED'
-      : 'GITHUB_AUTH_FAILED';
-    throw new SkillSyncError(code, `GitHub request failed with HTTP ${response.status}`);
-  }
-  if (response.status === 404) {
-    throw new SkillSyncError('GITHUB_NOT_FOUND', 'GitHub repository, ref, or path was not found');
-  }
-  throw new SkillSyncError(
-    'GITHUB_REQUEST_FAILED',
-    `GitHub request failed with HTTP ${response.status}`,
-  );
+function toGitHubTreeEntry(entry: RepoTreeEntry): GitHubTreeEntry {
+  return { path: entry.path, mode: '', type: entry.type, sha: entry.id, size: entry.size, url: '' };
 }
 
 async function fetchCommit(params: {
@@ -541,88 +481,14 @@ async function fetchCommit(params: {
   token: string;
   source: SkillSyncGitHubSourceConfig;
 }): Promise<GitHubCommitResponse> {
-  const owner = encodeURIComponent(params.source.owner);
-  const repo = encodeURIComponent(params.source.repo);
-  const ref = encodeGitHubPath(params.source.ref);
-  return githubJson<GitHubCommitResponse>({
-    fetchFn: params.fetchFn,
+  const adapter = createGitHubRepoAdapter({
+    owner: params.source.owner,
+    repo: params.source.repo,
     token: params.token,
-    pathname: `/repos/${owner}/${repo}/commits/${ref}`,
-  });
-}
-
-async function fetchTree(params: {
-  fetchFn: FetchFn;
-  token: string;
-  source: SkillSyncGitHubSourceConfig;
-  treeSha: string;
-  recursive?: boolean;
-}): Promise<GitHubTreeResponse> {
-  const owner = encodeURIComponent(params.source.owner);
-  const repo = encodeURIComponent(params.source.repo);
-  const treeSha = encodeURIComponent(params.treeSha);
-  const recursive = params.recursive ?? true;
-  return githubJson<GitHubTreeResponse>({
     fetchFn: params.fetchFn,
-    token: params.token,
-    pathname: `/repos/${owner}/${repo}/git/trees/${treeSha}${recursive ? '?recursive=1' : ''}`,
   });
-}
-
-async function fetchTreeAtPath(params: {
-  fetchFn: FetchFn;
-  token: string;
-  source: SkillSyncGitHubSourceConfig;
-  rootTreeSha: string;
-  repoPath: string;
-  assertNotCancelled: AssertNotCancelled;
-}): Promise<GitHubTreeEntry[]> {
-  const normalizedPath = normalizeRepoPath(params.repoPath);
-  let treeSha = params.rootTreeSha;
-  if (normalizedPath) {
-    for (const segment of normalizedPath.split('/')) {
-      params.assertNotCancelled();
-      const tree = await fetchTree({
-        fetchFn: params.fetchFn,
-        token: params.token,
-        source: params.source,
-        treeSha,
-        recursive: false,
-      });
-      params.assertNotCancelled();
-      if (tree.truncated) {
-        throw new SkillSyncError('GITHUB_TREE_TRUNCATED', 'GitHub tree response was truncated');
-      }
-      const next = tree.tree.find((entry) => entry.type === 'tree' && entry.path === segment);
-      if (!next) {
-        throw new SkillSyncError(
-          'GITHUB_PATH_NOT_FOUND',
-          `Configured GitHub skill path "${normalizedPath}" was not found`,
-        );
-      }
-      treeSha = next.sha;
-    }
-  }
-
-  params.assertNotCancelled();
-  const tree = await fetchTree({
-    fetchFn: params.fetchFn,
-    token: params.token,
-    source: params.source,
-    treeSha,
-    recursive: true,
-  });
-  params.assertNotCancelled();
-  if (tree.truncated) {
-    throw new SkillSyncError('GITHUB_TREE_TRUNCATED', 'GitHub tree response was truncated');
-  }
-  if (!normalizedPath) {
-    return tree.tree;
-  }
-  return tree.tree.map((entry) => ({
-    ...entry,
-    path: `${normalizedPath}/${normalizeRepoPath(entry.path)}`,
-  }));
+  const commit = await withAdapterErrors(() => adapter.resolveCommit(params.source.ref));
+  return { sha: commit.id, commit: { tree: { sha: commit.treeId } } };
 }
 
 async function fetchConfiguredTreeEntries(params: {
@@ -632,12 +498,25 @@ async function fetchConfiguredTreeEntries(params: {
   rootTreeSha: string;
   assertNotCancelled: AssertNotCancelled;
 }): Promise<GitHubTreeEntry[]> {
+  const adapter = createGitHubRepoAdapter({
+    owner: params.source.owner,
+    repo: params.source.repo,
+    token: params.token,
+    fetchFn: params.fetchFn,
+  });
+  const commit: RepoCommit = { id: params.rootTreeSha, treeId: params.rootTreeSha };
   const entriesByPath = new Map<string, GitHubTreeEntry>();
   for (const repoPath of params.source.paths) {
-    const entries = await fetchTreeAtPath({ ...params, repoPath });
+    const entries = await withAdapterErrors(() =>
+      adapter.fetchTreeEntries(commit, {
+        ref: params.source.ref,
+        pathPrefix: repoPath,
+        assertNotCancelled: params.assertNotCancelled,
+      }),
+    );
     for (const entry of entries) {
       const normalizedPath = normalizeRepoPath(entry.path);
-      entriesByPath.set(normalizedPath, { ...entry, path: normalizedPath });
+      entriesByPath.set(normalizedPath, toGitHubTreeEntry({ ...entry, path: normalizedPath }));
     }
   }
   return [...entriesByPath.values()];
@@ -649,21 +528,18 @@ async function fetchBlob(params: {
   source: SkillSyncGitHubSourceConfig;
   sha: string;
 }): Promise<Buffer> {
-  const owner = encodeURIComponent(params.source.owner);
-  const repo = encodeURIComponent(params.source.repo);
-  const sha = encodeURIComponent(params.sha);
-  const blob = await githubJson<GitHubBlobResponse>({
-    fetchFn: params.fetchFn,
+  const adapter = createGitHubRepoAdapter({
+    owner: params.source.owner,
+    repo: params.source.repo,
     token: params.token,
-    pathname: `/repos/${owner}/${repo}/git/blobs/${sha}`,
+    fetchFn: params.fetchFn,
   });
-  if (blob.encoding !== 'base64') {
-    throw new SkillSyncError(
-      'GITHUB_UNSUPPORTED_BLOB',
-      `Unsupported GitHub blob encoding "${blob.encoding}"`,
-    );
-  }
-  return Buffer.from(blob.content.replace(/\s/g, ''), 'base64');
+  return withAdapterErrors(() =>
+    adapter.fetchFileContent(
+      { id: '', treeId: '' },
+      { ref: params.source.ref, entry: { path: '', type: 'blob', id: params.sha } },
+    ),
+  );
 }
 
 function isSkillRootWithinDiscoveryDepth(
